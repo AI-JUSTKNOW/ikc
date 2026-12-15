@@ -6,6 +6,7 @@ package cmd
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/foks-proj/go-foks/client/libclient"
 	"github.com/foks-proj/go-foks/lib/core"
@@ -14,6 +15,12 @@ import (
 
 func rootCmdSwissArmyKnife() *cobra.Command {
 	name := libclient.CLIName()
+	// Release tags can include a prerelease suffix. Keep the numeric version
+	// used for protocol negotiation independent of the CLI display version.
+	version := core.CurrentSoftwareVersion.String()
+	if tag, ok := strings.CutPrefix(libclient.LinkerVersion, "v"); ok && tag != "" {
+		version = tag
+	}
 	root := &cobra.Command{
 		Use:   name,
 		Short: "ikc client for encrypted personal and team secrets",
@@ -30,7 +37,7 @@ Use synthetic data during the free beta. Legacy KV files have separate permissio
   %[1]s signup --require-yubikey --prompt-pin
   %[1]s vault unlock
   %[1]s vault --help`, name),
-		Version: core.CurrentSoftwareVersion.String(),
+		Version: version,
 	}
 	root.AddGroup(
 		&cobra.Group{ID: "start", Title: "Getting started:"},
@@ -137,7 +144,7 @@ func versionCmd(m libclient.MetaContext) *cobra.Command {
 		Use:   "version",
 		Short: "Print the client version",
 		Run: func(cmd *cobra.Command, args []string) {
-			fmt.Printf("%s version %s\n", cmd.Root().Name(), core.CurrentSoftwareVersion.String())
+			fmt.Printf("%s version %s\n", cmd.Root().Name(), cmd.Root().Version)
 			if verbose {
 				fmt.Printf(" - commit: %s\n", libclient.LinkerVersion)
 				fmt.Printf(" - protocol compatibility version: %d\n", core.CurrentCompatibilityVersion)
