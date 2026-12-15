@@ -1,0 +1,250 @@
+.Dd December 14, 2026
+.Dt IKC 1
+.Os
+.Sh NAME
+.Nm ikc ,
+.Nm foks
+.Nd ikc client for encrypted personal and team secrets
+.Sh SYNOPSIS
+.Nm ikc
+.Ar command
+.Op Ar arguments ...
+.Nm
+.Cm vault
+.Op Fl Fl workspace Ar id
+.Ar operation
+.Op Ar arguments ...
+.Sh DESCRIPTION
+The ikc pilot uses the FOKS identity system and local agent.
+The pilot supports macOS and Linux clients and a Linux server.
+Each vault operation requires a connection to the self-hosted server.
+Use synthetic secrets during the pilot.
+Run
+.Nm Cm vault Fl Fl help
+for the complete list of vault operations.
+.Sh FIRST USE
+Get the public client.json profile and a private invitation from your operator.
+Verify the file through a trusted channel.
+In the directory that contains the file, start the agent.
+.Bd -literal -offset indent
+ikc agent --profile ./client.json --no-yubikey-management-backup
+.Ed
+.Pp
+Compare the five addresses with the operator's settings.
+Leave the agent running.
+The last option disables encrypted management key uploads for this agent run.
+It leaves existing backups in place.
+Keep a separate recovery method.
+In another terminal under the same login, create your account once.
+Use a dedicated test YubiKey with firmware 5.3 or later.
+Use an existing PIV PIN of 6 to 8 digits other than the factory PIN.
+Enter the invitation at the hidden prompt.
+Choose two empty slots.
+Record the serial number and the first slot privately.
+Enter the PIN at the hidden prompt.
+.Bd -literal -offset indent
+ikc signup --require-yubikey --prompt-pin
+ikc vault unlock
+.Ed
+.Pp
+Both new keys require the PIN and allow use without a touch.
+Without
+.Fl Fl prompt-pin ,
+signup can create keys without PIN protection.
+For a software account, use
+.Nm ikc Fl Fl simple-ui Cm signup
+and select local keys.
+Skip
+.Cm vault unlock
+and
+.Cm vault lock
+with a software key.
+If a passphrase protects the key, use
+.Nm ikc Cm passphrase unlock .
+.Pp
+After a restart, use the same profile and backup option.
+For a YubiKey account, unlock the account and then the workspace.
+.Bd -literal -offset indent
+ikc yubikey unlock --prompt-pin
+ikc vault unlock
+.Ed
+.Pp
+Use
+.Nm ikc Cm vault lock
+to end the five-minute vault session early.
+The agent retains the PIN for account operations.
+Use
+.Nm ikc Cm key lock
+to lock the account and discard the active card's cached PIN and management key.
+.Sh RECOVERY
+.Ss Register a spare
+Connect the original owner YubiKey and a separate spare.
+Unlock the account with the original key.
+Identify the spare by its hardware serial number.
+Choose two empty retired PIV slots and a unique name.
+.Bd -literal -offset indent
+ikc yubikey explore
+ikc yubikey explore --serial "$SPARE_SERIAL"
+ikc yubikey add-spare --check --name "Recovery key" \e
+    --serial "$SPARE_SERIAL" --slot "$SPARE_SLOT" \e
+    --pq-slot "$SPARE_PQ_SLOT"
+.Ed
+.Pp
+The check verifies the owner, name and slots without the spare's PIN.
+Remove
+.Fl Fl check
+to create two permanent keys and give the spare full owner access.
+Enter the spare's existing PIN at the prompt.
+Both keys require the PIN and allow use without a touch.
+If registration stops, inspect the slots and the account key list.
+The client cannot undo a PIV write.
+.Pp
+Record the serial number, first slot and account key ID privately.
+Test recovery with only the spare connected.
+.Ss Recover an account
+On a new client, start the agent with your original profile.
+Use a previously registered key and its primary slot.
+.Bd -literal -offset indent
+ikc yubikey explore
+ikc yubikey use --serial "$SERIAL" \e
+    --slot "$PRIMARY_SLOT" --prompt-pin
+ikc vault unlock
+.Ed
+.Pp
+Verify the first value against a checkpoint from a trusted device.
+If you lost the original key, verify the spare before you revoke the lost key.
+Check the account key ID with
+.Nm ikc Cm key list Fl Fl current-user-keys .
+Use
+.Nm ikc Cm key revoke Ar lost-key-id
+and then
+.Nm ikc Cm vault rekey .
+Replace any exposed credentials.
+.Sh VAULT ACCESS
+Use an absolute path without a trailing slash.
+The default workspace belongs to the current user.
+For a team or another owner's workspace, specify its ID with
+.Fl Fl workspace .
+.Bl -tag -width "checkpoint"
+.It Cm create
+Read a new value from standard input or a file.
+Only an owner can create or delete a secret.
+.It Cm get
+Write the exact value to standard output.
+Output to a terminal requires
+.Fl Fl show .
+.It Cm export Ar folder Fl Fl out Ar file
+Write the descendants you can both list and read to a new JSON file.
+Use
+.Pa /
+for all eligible secrets.
+The file contains plaintext names and Base64 values.
+Base64 does not encrypt values.
+Use a private directory on encrypted storage that supports hard links.
+With
+.Fl Fl if-checkpoint Ar checkpoint ,
+the export stops before it writes a file unless the selection matches the
+checkpoint from
+.Cm checkpoint Fl Fl export .
+A job that starts with an empty client home needs this option.
+Store the checkpoint with the job configuration.
+.It Cm grant
+Only a workspace owner can grant access.
+Server operators also need owner access.
+The owner must confirm each new or wider grant.
+Preview the rule with
+.Fl Fl dry-run .
+Check the workspace, recipient, matching paths, permissions and expiry.
+Repeat the same request with
+.Fl Fl if-preview Ar token
+in place of
+.Fl Fl dry-run .
+Without either option, a valid request shows the preview and exits
+with a confirmation error.
+It saves nothing.
+If the directory or rule changes, review a new preview.
+A value change alone leaves the preview valid.
+.Pp
+By default the recipient can read one exact path on this host.
+With
+.Fl Fl folder ,
+all current and future descendants inherit the grant.
+This applies even if the folder is empty today.
+A grant on the folder
+.Pa /shop
+also covers
+.Pa /shop/prod .
+Use
+.Fl Fl list-only
+to share names without values.
+An update grant includes read access.
+.It Cm revoke
+Remove a grant and rotate keys.
+Replace the underlying credential if a former reader knew its value.
+.It Cm rekey
+Rotate all value keys as the owner.
+Remove expired grants and grants tied to a previous team membership.
+If a member rejoins or changes roles, review access after rotation.
+Issue new grants as needed.
+.It Cm checkpoint
+Print a verified reference to the current signed value.
+Use an independent channel to transfer it to a new device.
+Supply it to
+.Cm get
+with
+.Fl Fl if-checkpoint .
+With
+.Fl Fl export ,
+the argument is a folder.
+The command prints the checkpoint for
+.Cm export
+of that folder.
+It prints no values.
+.El
+.Sh EXAMPLES
+Create and export a synthetic secret in your own workspace.
+Use a new output file on private storage.
+Check the command's exit status before using the file.
+.Bd -literal -offset indent
+umask 077
+set -C
+printf '%s' demo | ikc vault create /shop/dev/URL
+ikc vault get /shop/dev/URL > ./exported-value
+.Ed
+.Pp
+As the owner, preview a read grant for the sample.
+.Bd -literal -offset indent
+ikc vault grant /shop/dev/URL "$READER_ID" --dry-run
+.Ed
+.Pp
+Check the recipient and the exact path.
+Verify read access only and no expiry.
+Set
+.Ev PREVIEW
+to the reviewed token.
+Confirm the grant.
+.Bd -literal -offset indent
+ikc vault grant /shop/dev/URL "$READER_ID" \e
+    --if-preview "$PREVIEW"
+.Ed
+.Sh COMPATIBILITY
+The
+.Nm foks
+command uses the same local accounts and agent.
+The
+.Fl Fl config
+option accepts a local client configuration.
+It resolves relative paths inside the configuration directory.
+Use
+.Fl Fl profile
+on the agent for a server profile.
+.Sh SECURITY
+Give each restricted job its own operating system account, home and agent.
+Processes under one login can use the same unlocked agent.
+The daily YubiKey can sign without a touch.
+All environments use the same explicit path grants.
+Confirmation requires no touch and cannot prove human presence.
+Jobs can read under existing grants without further confirmation.
+Legacy
+.Cm kv
+data has a separate access policy.

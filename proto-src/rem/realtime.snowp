@@ -1,0 +1,335 @@
+// Copyright (c) 2025 ne43, Inc.
+// Licensed under the MIT License. See LICENSE in the project root for details.
+
+// FOKS realtime / chat server RPC surface. Stage 1a per
+// docs/chat-server-design.md: direct team membership only, no ad-hoc teams,
+// no attachments, no push notifications, single-server-only (no pubsub).
+
+@0xe4c09e0a92d798d4;
+
+go:import "github.com/foks-proj/go-foks/proto/lib" as lib;
+
+// Identifies who's reading their inbox. UID auth is always implicit from the
+// device cert; we just carry appID and the home host's vhost.
+struct RTInboxKey {
+    appID @0 : lib.RTAppID;
+}
+
+// Send a message into an existing channel. Server fills insertTime, server-
+// side seq (and rejects if expectedSeq != server's next seq, if provided).
+struct RTSendArg {
+    md @0 : lib.RTMsgMetadata;
+    chid @1 : lib.RTChannelIDShort; // send short channel ID to save bytes
+    mw @2 : lib.RTMsgWrapper;
+    expectedPrevSeq @3 : lib.RTMsgSeq; // 0 if unspecified
+}
+
+struct RTSendRes {
+    seq @0 : lib.RTMsgSeq;
+    insertTime @1 : lib.Time;
+    // True when this send was an idempotent replay: the msgID had already
+    // been delivered, and seq/insertTime are the original delivery's, not a
+    // new row's. Old servers omit the field, which decodes as false.
+    wasReplay @2 : Bool;
+}
+
+// Inbox sync. Client sends its highest known inbox_version; server returns
+// metadata for every channel that bumped past `since` and the new head.
+struct RTGetChangedThreadsArg {
+    appID @0 : lib.RTAppID;
+    since @1 : lib.RTInboxVersion;    // 0 = full sync
+    max @2 : Uint;                    // page size; 0 = server default
+}
+
+struct RTReadThroughArg {
+    channelID @0 : lib.RTChannelID;
+    seq @1 : lib.RTMsgSeq;
+}
+
+// Long-poll subscription: blocks until inbox advances or timeout. Stand-in
+// for true server-push (Stage 2c). Client immediately re-issues on return.
+struct RTPollInboxArg {
+    appID @0 : lib.RTAppID;
+    since @1 : lib.RTInboxVersion;
+    timeout @2 : lib.DurationMilli;
+}
+
+struct RTLastMsg {
+    seq @0 : lib.RTMsgSeq;
+    typ @1 : lib.RTMsgType;
+    insertTime @2 : lib.Time;
+    sender @3 : Option(lib.PartyID);
+    furtherUserAttribution @4 : Option(lib.UID);
+}
+
+struct RTChannelMetadata @0xddf6b26b2ace1535 {
+    id @0 : lib.RTChannelID;
+    parentTeam @1 : lib.TeamID;
+    appID @2 : lib.RTAppID;
+    seqno @3 : lib.RTChannelSeqno;    // CAS-bumps on metadata edits
+    nameBox @4 : lib.RTBoxRG;         // encrypted channel name
+    descBox @5 : Option(lib.RTBoxRG); // channel description (optional)
+    roles @6 : lib.RolePair;          // read/write roles in parent team
+    lastMsg @7 : Option(RTLastMsg);   // or NULL if no messages sent
+    ctime @8 : lib.Time;
+    mtime @9 : lib.Time;
+    updatedAt @10 : lib.RTChannelSetVersion;
+    tier @11 : lib.RTChannelTier;
+    unreadable @12 : Bool; // caller's role is below the read role: name is shown
+                           // (for collision detection) but desc/lastMsg withheld
+    // Set at creation: this channel is excluded from the push_outbox fan-out
+    // on send. Inbox-version delivery is unaffected, so parked long-polls
+    // still wake; only the phone notification is suppressed. For channels
+    // carrying app control traffic rather than conversation.
+    noPush @13 : Bool;
+    // An archived channel is closed to new activity and gone from the inbox,
+    // but it deliberately STAYS in this listing: the channel set doubles as
+    // the team's name registry, names are PTK-encrypted so only a client can
+    // compare them, and a client can only refuse a duplicate name it can
+    // still see. Dropping archived rows here would free the name and make
+    // every un-archive a collision the server cannot detect. The caller is
+    // therefore what hides an archived channel from a channel list.
+    archived @14 : Bool;
+}
+
+// What rtUpdateChannel does to a channel's description. Keep and Clear are
+// distinct so that a rename which says nothing about the description leaves
+// it alone.
+enum RTChannelDescUpdateType {
+    Keep @0;
+    Clear @1;
+    Set @2;
+}
+
+variant RTChannelDescUpdate switch (t : RTChannelDescUpdateType) {
+    case Set @2: lib.RTBoxRG;
+    default: void;
+}
+
+// A held push row, by member and message seq, that the holder of a push hold
+// deletes instead of releasing.
+struct RTPushDrop {
+    uid @0 : lib.UID;
+    seq @1 : lib.RTMsgSeq;
+}
+
+// One content-free push the holder of a push hold queues for a member. handle
+// is opaque (at most 32 bytes) and is stored in push_outbox.data as-is; empty
+// means none.
+struct RTPushNotify {
+    uid @0 : lib.UID;
+    handle @1 : Blob;
+}
+
+struct RTChannelSet {
+    vers @0 : lib.RTChannelSetVersion;
+    lst @1 : List(RTChannelMetadata);
+    mtime @2 : lib.Time;
+}
+
+// receiver already knows channelID, so we don't include it here
+// to shave bytes.
+struct RTMsg @0x7bcd22765c8cd757 {
+    md @0 : lib.RTMsgMetadata;
+    mw @1 : lib.RTMsgWrapper;
+    seq @2 : lib.RTMsgSeq;
+    sender @3 : Option(lib.PartyID);  // nil for server-authored
+    insertTime @4 : lib.Time;  // server-asserted insert time
+}
+
+// One channel's worth of inbox state for a particular user. Returned by
+// the inbox sync RPC.
+struct RTInboxChannel {
+    md @0 : RTChannelMetadata;
+    inboxVersion @1 : lib.RTInboxVersion;  // version at which this channel last bumped
+    readThrough @2 : lib.RTMsgSeq;         // max seq this user has read; 0 = unread
+    hidden @3 : Bool;
+    muted @4 : Bool;
+}
+
+// "What changed since lastInboxVersion" snapshot.
+struct RTInboxDelta {
+    inboxVersion @0 : lib.RTInboxVersion;  // current head; client stores this
+    appID @1 : lib.RTAppID;
+    channels @2 : List(RTInboxChannel);
+}
+
+// Contiguous-range portion of a thread query. Direction is implied.
+struct RTThreadRangeBookends {
+    start @0 : lib.RTMsgSeq;         // inclusive; cannot be 0
+    end @1 : lib.RTMsgSeq;           // inclusive; cannot be 0
+}
+
+struct RTThreadQuery {
+    channelID @0 : lib.RTChannelID;
+    bookends @1 : List(RTThreadRangeBookends);  // nil = skip the range query
+    seqs @2 : List(lib.RTMsgSeq);               // empty = skip the seq query
+}
+
+// Sequential set of messages
+struct RTMsgList {
+    lst @0 : List(RTMsg);
+}
+
+struct RTThreadPage {
+    // Result of the range query; empty if no range was requested. The client
+    // paginates by re-requesting from rangeMsgs[last].seq+1 (or -1).
+    // We can ask for one or more ranges, hence List of Lists.
+    rangeMsgs @0 : List(RTMsgList);
+    // Result of the seq query: found-only, in no particular order, each carrying
+    // its own seq so the caller can slot it back into the right hole. Seqs with
+    // no matching message are simply absent. Empty if no seqs were requested.
+    seqMsgs @1 : List(RTMsg);
+}
+
+protocol RealTime
+    errors lib.Status
+    argHeader lib.Header
+    resHeader lib.Header @0x4f58e7d4 {
+
+    // Create a new channel under a (team, appID).
+    // Per-user metadata included in channel creation, persisted into user_channels
+    // for the creating user. Other team members get default rows fanned out by
+    // the server.
+    rtNewChannel @0 (
+        md @0 : RTChannelMetadata,
+        setVers @1 : lib.RTChannelSetVersion /* from fetch, so we don't race */
+    );
+
+    // Look up a single channel's server-side metadata by ID. User auth only;
+    // requires a user_channels row.
+    rtGetChannel @1 (
+        channelID @0 : lib.RTChannelID
+    ) -> RTChannelMetadata;
+
+    // List all channels under a (team, appID). User auth only; requires the
+    // caller to have at least one user_channels row in this team. Stage 1a
+    // does no pagination; channel counts are expected to be small. Note, we 
+    // are focusing on a particular team, not all channels available to the user.
+    // Include a `last` so that only new changes to the channel set are included,
+    // allowing fresh caches to power the flow rather than needing new server data.
+    rtListAllChannelsForTeam @2 (
+        team @0 : lib.TeamID,
+        appID @1 : lib.RTAppID,
+        last @2 : lib.RTChannelSetVersion
+    ) -> RTChannelSet;
+
+    // Send a message. Team auth at write role of the channel.
+    rtSend @3 (
+        rtarg @0 : RTSendArg
+    ) -> RTSendRes;
+
+    // Fetch a page of messages from a channel. User auth only.
+    rtGetThread @4 (
+        q @0 : RTThreadQuery
+    ) -> RTThreadPage;
+
+    // Get the current inbox head for this user+app (cheap no-op sync).
+    rtGetInboxVersion @5 (
+        key @0 : RTInboxKey
+    ) -> lib.RTInboxVersion;
+
+    // "What changed since `since`": the inbox sync RPC.
+    rtGetChangedThreads @6 (
+        rtarg @0 : RTGetChangedThreadsArg
+    ) -> RTInboxDelta;
+
+    // Mark the user's read pointer in this channel. Bumps inbox_version so
+    // other devices see the read state.
+    rtReadThrough @7 (
+        rtarg @0 : RTReadThroughArg
+    );
+
+    // Long-poll for inbox bumps. Stand-in for server-push; Stage 2c will
+    // replace with bidirectional push via a ChatPush client protocol + Redis.
+    rtPollInbox @8 (
+        rtarg @0 : RTPollInboxArg
+    ) -> lib.RTInboxPollRes;
+
+    rtSelectVHost @9 (
+        host @0 : lib.HostID
+    ) : RTSelectVhost;
+
+    // Get all the recent messages, starting with most recent, and stopping
+    // at stopAt (which can be 0). Only give back lim messages at most.
+    // Will be sent back in descending order.
+    rtGetThreadRecents @10 (
+        ch @0 : lib.RTChannelID,
+        stopAt @1 : lib.RTMsgSeq,
+        lim @2 : Uint
+    ) -> RTMsgList;
+
+    // Register/refresh this device's push token
+    // for the AUTHENTICATED user. deviceKey is the caller's device
+    // verify-key EntityID, a namespacing hint only (rows are always scoped
+    // to the authenticated uid); enabled=false disables delivery (opt-out).
+    rtSetPushToken @11 (
+        platform @0 : lib.RTPushPlatform,
+        token @1 : lib.RTPushToken,
+        deviceKey @2 : lib.EntityID,
+        enabled @3 : Bool
+    );
+
+    // Push holds. A team admin may place a push hold on a (team, appID) and
+    // becomes its holder. While the holder is an active team member, a send
+    // into any channel of the team whose read role the holder's role clears
+    // writes its push_outbox rows as 'held' instead of 'queued'. Only the
+    // holder decides held rows. Setting again replaces the holder. Clearing
+    // (team admin) releases every held row of the team's channels in the app.
+    rtSetPushHold @12 (
+        team @0 : lib.TeamID,
+        appID @1 : lib.RTAppID
+    );
+    rtClearPushHold @13 (
+        team @0 : lib.TeamID,
+        appID @1 : lib.RTAppID
+    );
+
+    // Holder only. For the channel's held rows with seq <= throughSeq: rows of
+    // members in keep stay held, rows named in drop are deleted, and for every
+    // other member the highest seq is queued and the lower ones deleted.
+    // Only held rows change, so repeating a call is a no-op. keep and drop
+    // take at most 10,000 entries each.
+    rtReleasePushes @14 (
+        channelID @0 : lib.RTChannelID,
+        throughSeq @1 : lib.RTMsgSeq,
+        keep @2 : List(lib.UID),
+        drop @3 : List(RTPushDrop)
+    );
+
+    // Holder only. Queue one content-free 'system' push for each listed member
+    // who can read the channel; other members are skipped. A member listed
+    // more than once gets one push. At most 10,000 entries.
+    rtNotifyMembers @15 (
+        channelID @0 : lib.RTChannelID,
+        entries @1 : List(RTPushNotify)
+    );
+
+    // Change a channel's own metadata: rename, and/or set or clear the
+    // description. CAS on seqno -- the caller passes the seqno it last saw,
+    // and a mismatch is RTRaceError, which librt retries after re-reading.
+    // Team admins only. Permitted on an archived channel, because renaming
+    // one is how its reserved name is released.
+    //
+    // An absent nameBox keeps the name, and desc=Keep keeps the description;
+    // a call that keeps both is rejected. nameBox must be sealed at the
+    // channel's TIER name role (MinRTRole for bottom, AdminRole for admin),
+    // not at the caller's own role; a Set description at the channel's read
+    // role.
+    rtUpdateChannel @16 (
+        chid @0 : lib.RTChannelID,
+        seqno @1 : lib.RTChannelSeqno,
+        nameBox @2 : Option(lib.RTBoxRG),
+        desc @3 : RTChannelDescUpdate
+    );
+
+    // Archive or un-archive a channel. A target state rather than a one-way
+    // verb, so un-archive needs no second RPC and no later wire change.
+    // Team admins only; CAS on seqno as above.
+    rtSetChannelArchived @17 (
+        chid @0 : lib.RTChannelID,
+        seqno @1 : lib.RTChannelSeqno,
+        archived @2 : Bool
+    );
+
+}

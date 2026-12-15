@@ -1,0 +1,42 @@
+@0x91e92a25be867bc6;
+
+go:import "github.com/foks-proj/go-foks/proto/lib" as lib;
+
+protocol Vault
+    errors lib.Status
+    argHeader lib.Header
+    resHeader lib.Header @0xaf4f96fd {
+
+    vaultDescribe @0 (
+        auth @0 : KVAuth,
+        workspace @1 : lib.FQParty
+    ) -> lib.VaultManifest;
+
+    vaultGet @1 (
+        auth @0 : KVAuth,
+        workspace @1 : lib.FQParty,
+        headHash @2 : lib.StdHash,
+        resource @3 : lib.VaultID
+    ) -> lib.SignedVaultValue;
+
+    vaultUpdate @2 (
+        auth @0 : KVAuth,
+        workspace @1 : lib.FQParty,
+        next @2 : lib.SignedVaultValue
+    );
+
+    vaultPublish @3 (
+        auth @0 : KVAuth,
+        expected @1 : lib.StdHash,
+        snapshot @2 : lib.VaultSnapshot
+    );
+
+    // Return one snapshot in request order. Each distinct ID requires
+    // both list and read permission. Do not return partial results.
+    vaultExport @4 (
+        auth @0 : KVAuth,
+        workspace @1 : lib.FQParty,
+        headHash @2 : lib.StdHash,
+        resources @3 : List(lib.VaultID)
+    ) -> List(lib.SignedVaultValue);
+}

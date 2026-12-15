@@ -1,0 +1,102 @@
+// Local agent interface. Only a caller with access to the user's
+// unlocked agent may use this protocol.
+@0x9878e3de1bf9ac40;
+
+go:import "github.com/foks-proj/go-foks/proto/lib" as lib;
+
+struct VaultTarget {
+    actor @0 : lib.FQUser;
+    workspace @1 : lib.PartyID;
+}
+
+// The agent creates and verifies this session challenge locally.
+struct VaultUnlockChallenge @0x85fb2039d1dce33d {
+    target @0 : VaultTarget;
+    nonce @1 : lib.VaultID;
+    expires @2 : lib.Time;
+}
+
+// Hash the reviewed scope and verified identities. The signed head
+// commits to the path mapping. Value-only updates do not change it.
+struct VaultGrantReview @0xc50174c25302a376 {
+    target @0 : VaultTarget;
+    head @1 : lib.StdHash;
+    ownerKey @2 : lib.EntityID;
+    rule @3 : lib.VaultRule;
+    recipientKey @4 : lib.EntityID;
+}
+
+struct VaultGrantPreview {
+    rule @0 : lib.VaultRule;
+    paths @1 : List(lib.KVPath);
+    token @2 : lib.StdHash;
+}
+
+struct VaultExportEntry {
+    path @0 : lib.KVPath;
+    value @1 : lib.VaultPlaintext;
+    checkpoint @2 : lib.StdHash;
+}
+
+struct VaultExportCheckpointEntry {
+    path @0 : lib.KVPath;
+    checkpoint @1 : lib.StdHash;
+}
+
+// Hash the exported paths, sorted by name, with their value checkpoints.
+// A value checkpoint binds the signed head, so a directory change, a value
+// change or a different selection of paths changes this digest.
+struct VaultExportCheckpoint @0x40cff44884ba8ebe {
+    folder @0 : lib.KVPath;
+    entries @1 : List(VaultExportCheckpointEntry);
+}
+
+protocol Vault
+    errors lib.Status
+    argHeader Header
+    resHeader Header @0xa470649b {
+
+    clientVaultIdentity @0 () -> lib.FQUser;
+    clientVaultView @1 (actor @0 : lib.FQUser, viewer @1 : lib.PartyID);
+    clientVaultGet @2 (target @0 : VaultTarget, path @1 : lib.KVPath) -> lib.VaultPlaintext;
+    clientVaultList @3 (target @0 : VaultTarget, folder @1 : lib.KVPath) -> List(lib.KVPath);
+    clientVaultWrite @4 (
+        target @0 : VaultTarget,
+        path @1 : lib.KVPath,
+        value @2 : lib.VaultPlaintext,
+        create @3 : Bool
+    );
+    clientVaultRemove @5 (target @0 : VaultTarget, path @1 : lib.KVPath);
+    clientVaultGrant @6 (target @0 : VaultTarget, rule @1 : lib.VaultRule);
+    clientVaultRevoke @7 (target @0 : VaultTarget, recipient @1 : lib.UID, path @2 : lib.KVPath);
+    clientVaultGrants @8 (target @0 : VaultTarget) -> List(lib.VaultRule);
+    clientVaultRekey @9 (target @0 : VaultTarget);
+    clientVaultUnlock @10 (target @0 : VaultTarget) -> lib.Time;
+    clientVaultLock @11 (actor @0 : lib.FQUser);
+    clientVaultPreview @12 (target @0 : VaultTarget, rule @1 : lib.VaultRule) -> VaultGrantPreview;
+    // Never send a names-only or conditional grant to the old grant RPC.
+    clientVaultApply @13 (
+        target @0 : VaultTarget,
+        rule @1 : lib.VaultRule,
+        expected @2 : Option(lib.StdHash)
+    );
+    clientVaultInspect @14 (target @0 : VaultTarget) -> List(lib.VaultRule);
+    clientVaultCheckpoint @15 (target @0 : VaultTarget, path @1 : lib.KVPath) -> lib.StdHash;
+    clientVaultGetAt @16 (
+        target @0 : VaultTarget,
+        path @1 : lib.KVPath,
+        checkpoint @2 : lib.StdHash
+    ) -> lib.VaultPlaintext;
+    clientVaultExport @17 (
+        target @0 : VaultTarget,
+        folder @1 : lib.KVPath
+    ) -> List(VaultExportEntry);
+    // A separate method, so that an older agent refuses the precondition
+    // instead of ignoring it.
+    clientVaultExportAt @18 (
+        target @0 : VaultTarget,
+        folder @1 : lib.KVPath,
+        checkpoint @2 : lib.StdHash
+    ) -> List(VaultExportEntry);
+    clientVaultExportCheckpoint @19 (target @0 : VaultTarget, folder @1 : lib.KVPath) -> lib.StdHash;
+}

@@ -1,0 +1,417 @@
+package libclient
+
+import (
+	"sync"
+	"time"
+
+	"github.com/foks-proj/go-foks/lib/core"
+	"github.com/foks-proj/go-foks/proto/lcl"
+	proto "github.com/foks-proj/go-foks/proto/lib"
+	"github.com/foks-proj/go-foks/proto/rem"
+)
+
+type PLCNode struct {
+	sync.RWMutex
+	id            proto.FQParty
+	au            proto.FQUser
+	tm            *lcl.ConfigTeam // how this party was named on load; nil for the active user
+	skm           SharedKeyManager
+	voTok         *rem.TeamVOBearerToken
+	refreshTime   time.Time
+	directDstRole *proto.Role // might be null if we don't have direct membership
+}
+
+// Invalidate expires the node's cached state -- crucially its VO bearer token --
+// so the next Load re-mints rather than handing back a token the server has
+// already rejected. The stale token is deliberately left in place: if the reload
+// fails we'd rather retry with a doomed token than fail differently ("no VO
+// token") on a path that only wanted to refresh it.
+func (p *PLCNode) Invalidate() {
+	p.Lock()
+	defer p.Unlock()
+	p.refreshTime = time.Time{}
+}
+
+func (p *PLCNode) configTeam() *lcl.ConfigTeam {
+	p.RLock()
+	defer p.RUnlock()
+	return p.tm
+}
+
+func (p *PLCNode) DirectDstRole() *proto.Role {
+	p.RLock()
+	defer p.RUnlock()
+	return p.directDstRole
+}
+
+func (p *PLCNode) ActiveUser() proto.FQUser {
+	p.RLock()
+	defer p.RUnlock()
+	return p.au
+}
+
+func (p *PLCNode) FQEntityFixed() (*proto.FQEntityFixed, error) {
+	p.RLock()
+	defer p.RUnlock()
+	return p.id.FQEntity().Fixed()
+}
+
+func (p *PLCNode) FQParty() proto.FQParty {
+	p.RLock()
+	defer p.RUnlock()
+	return p.id
+}
+
+func (p *PLCNode) ViewTok() *rem.TeamVOBearerToken {
+	p.RLock()
+	defer p.RUnlock()
+	if p.voTok == nil {
+		return nil
+	}
+	ret := *p.voTok
+	return &ret
+}
+
+func (p *PLCNode) SKM() SharedKeyManager {
+	p.RLock()
+	defer p.RUnlock()
+	return p.skm
+}
+
+type PartyLoaderCache struct {
+	sync.RWMutex
+	au        *UserContext
+	parties   map[proto.FQEntityFixed]*PLCNode
+	fqptLocks core.Locktab[proto.StdHash]
+	fqptCache map[proto.StdHash]*proto.FQParty // Cache of FQTeamParsed -> FQParty
+}
+
+func NewPartyLoaderCache(au *UserContext) *PartyLoaderCache {
+	return &PartyLoaderCache{
+		au:        au,
+		parties:   make(map[proto.FQEntityFixed]*PLCNode),
+		fqptCache: make(map[proto.StdHash]*proto.FQParty),
+	}
+}
+
+type PLCOpts struct {
+	Lock bool
+	// ForceRefresh bypasses the node-freshness shortcut for team loads, forcing
+	// a reload (and hence a fresh view bearer token). Used to recover when a
+	// cached token turns out to be stale server-side -- e.g. the caller's role
+	// in the team changed inside the freshness window.
+	ForceRefresh bool
+}
+
+// getLockedNode returns the node for fqp, creating it if needed, locked.
+//
+// p is never held while waiting on another lock. loadTeam holds a node's lock
+// across a network reload and then takes p, so waiting on the node under p
+// deadlocks. fqptLocks does not serialize the two: it is keyed by how the team
+// was named, and a team named two ways (e.g. by name and by ID) is two keys but
+// one node. p.au.FQU() is called outside p for the same reason: it takes the
+// user lock, which is held across I/O.
+//
+// A new node is visible in p.parties before its creator locks it. That is
+// fine: nothing reads a node without locking it, and an empty node is filled
+// in by whoever locks it first (loadUser: skm == nil; loadTeam: !isFresh).
+func (p *PartyLoaderCache) getLockedNode(
+	fqp proto.FQParty,
+) (
+	*PLCNode, // new KVP, return locked so we can initialize it
+	error,
+) {
+	fqef, err := fqp.FQEntity().Fixed()
+	if err != nil {
+		return nil, err
+	}
+	ret := p.lookupNode(*fqef, nil)
+	if ret == nil {
+		ret = p.lookupNode(*fqef, &PLCNode{
+			id: fqp,
+			au: p.au.FQU(),
+		})
+	}
+	ret.Lock()
+	return ret, nil
+}
+
+// lookupNode returns the node for fqef. If there is none and fresh is non-nil,
+// fresh is inserted and returned. Holds p only for the map access.
+func (p *PartyLoaderCache) lookupNode(fqef proto.FQEntityFixed, fresh *PLCNode) *PLCNode {
+	p.Lock()
+	defer p.Unlock()
+	if ret := p.parties[fqef]; ret != nil {
+		return ret
+	}
+	if fresh != nil {
+		p.parties[fqef] = fresh
+	}
+	return fresh
+}
+
+func (p *PartyLoaderCache) loadUser(m MetaContext, opts *PLCOpts) (*PLCNode, error) {
+	plcn, err := p.getLockedNode(p.au.FQParty())
+	if err != nil {
+		return nil, err
+	}
+	defer plcn.Unlock()
+	if plcn.skm != nil {
+		return plcn, nil
+	}
+	skm, err := p.au.GetSharedKeyManager(m)
+	if err != nil {
+		return plcn, nil
+	}
+	plcn.skm = skm
+	return plcn, nil
+}
+
+func (n *PLCNode) isFresh(m MetaContext) (bool, error) {
+	if n.voTok == nil || n.skm == nil {
+		return false, nil
+	}
+	if n.refreshTime.IsZero() {
+		return false, nil
+	}
+	now := m.G().Now()
+	diff := now.Sub(n.refreshTime)
+	dur, err := m.G().Cfg().TeamCacheTimeout()
+	if err != nil {
+		return false, err
+	}
+	return (diff < dur), nil
+}
+
+func (k *PLCNode) refresh(
+	m MetaContext,
+	tm lcl.ConfigTeam,
+	tw *TeamWrapper,
+	userRoleInTeam *proto.Role,
+) {
+	k.refreshTime = m.G().Now()
+	k.tm = &tm
+	k.skm = tw.KeyRing()
+	k.voTok = tw.VOBearerToken()
+	k.directDstRole = userRoleInTeam
+}
+
+func (p *PartyLoaderCache) loadTeam(
+	m MetaContext,
+	tm lcl.ConfigTeam,
+	opts *PLCOpts,
+) (
+	*PLCNode, error,
+) {
+	hsh, err := core.PrefixedHash(&tm)
+	if err != nil {
+		return nil, err
+	}
+
+	// Single-flight all activity for this FQTeamParsed, which otherwise is hard to lock
+	// using our various caches.
+	lh := p.fqptLocks.Acquire(*hsh)
+	defer lh.Release()
+
+	p.Lock()
+	membId := p.fqptCache[*hsh]
+	p.Unlock()
+
+	force := opts != nil && opts.ForceRefresh
+	if membId != nil && !force {
+		cached, err := p.getLockedNode(*membId)
+		if err != nil {
+			return nil, err
+		}
+		fresh, err := cached.isFresh(m)
+		cached.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		if fresh {
+			return cached, nil
+		}
+	}
+
+	// Different spellings of a team share one key ring. Resolve the name
+	// first, then serialize reloads on that team's node. A forced refresh
+	// must also bypass the cache on the first use of a new spelling.
+	minder := p.au.TeamMinder()
+	loadOpts := LoadTeamOpts{Refresh: true}
+	fqt, err := minder.ResolveAndReindex(m, tm, &loadOpts)
+	if err != nil {
+		return nil, err
+	}
+	fqp := fqt.FQParty()
+	plcn, err := p.getLockedNode(fqp)
+	if err != nil {
+		return nil, err
+	}
+	defer plcn.Unlock()
+
+	if !force {
+		fresh, err := plcn.isFresh(m)
+		if err != nil {
+			return nil, err
+		}
+		if fresh {
+			p.Lock()
+			p.fqptCache[*hsh] = &fqp
+			p.Unlock()
+			return plcn, nil
+		}
+	}
+	record, err := minder.LoadTeamWithFQTeam(m, *fqt, loadOpts)
+	if err != nil {
+		return nil, err
+	}
+	tw := record.Tw()
+
+	// also keep track of the active user's direct role in the loaded team.
+	// it might be indirect membership, so it might not be known
+
+	// the role of the user's device
+	srcRole := p.au.Role()
+	memb, err := tw.GetMember(p.au.FQParty(), srcRole)
+	if err != nil {
+		return nil, err
+	}
+	var mr *proto.Role
+	if memb != nil {
+		mr = &memb.Mr.DstRole
+	}
+	plcn.refresh(m, tm, tw, mr)
+	p.Lock()
+	p.fqptCache[*hsh] = &fqp
+	p.Unlock()
+	return plcn, nil
+}
+
+// Refresh forces a reload of a node whose cached VO bearer token the server has
+// rejected, bypassing the TeamCacheTimeout freshness window. Without it a token
+// invalidated by a roster change (see the "stale member" rejection in
+// CheckTeamVOBearerToken) keeps being replayed until the window expires -- on
+// mobile that window is minutes, so every team KV op fails in the meantime.
+// Reloading via TeamMinder alone does not help: it refreshes a different cache,
+// and the token callers actually present comes from here.
+//
+// A no-op for the active user's own node, which carries no token.
+func (p *PartyLoaderCache) Refresh(m MetaContext, n *PLCNode) error {
+	if n == nil {
+		return nil
+	}
+	tm := n.configTeam()
+	if tm == nil {
+		return nil
+	}
+	n.Invalidate()
+	_, err := p.loadTeam(m, *tm, &PLCOpts{})
+	return err
+}
+
+// Load a PLCNode, from a FQTeamParsed if specified. Return a PLCNode, which
+// has a party's FQParty, its keys, and also a VOBearerToken in the case
+// of a team. Refresh from time to time. The PLCNode returned can be **locked**
+// if specified so we don't need to worry about races in the case of creating
+// a new object
+func (p *PartyLoaderCache) Load(
+	m MetaContext,
+	actingAs lcl.ConfigTeam,
+	opts *PLCOpts,
+) (
+	*PLCNode,
+	error,
+) {
+	typ, err := actingAs.GetT()
+	if err != nil {
+		return nil, err
+	}
+	if typ == lcl.ConfigTeamType_None {
+		return p.loadUser(m, opts)
+	}
+	return p.loadTeam(m, actingAs, opts)
+}
+
+type BaseMinderNoder interface {
+	SetPLCNode(n *PLCNode)
+}
+
+type BaseMinder[
+	N any, P interface {
+		*N
+		BaseMinderNoder
+	}] struct {
+	plc        *PartyLoaderCache
+	partiesMu  sync.Mutex
+	parties    map[proto.FQEntityFixed]P
+	initNodeFn func(n *N)
+}
+
+func NewBaseMinder[N any, P interface {
+	*N
+	BaseMinderNoder
+}](
+	au *UserContext,
+	initNodeFn func(n *N),
+) *BaseMinder[N, P] {
+	return &BaseMinder[N, P]{
+		plc:        au.PartyLoaderCache(),
+		parties:    make(map[proto.FQEntityFixed]P),
+		initNodeFn: initNodeFn,
+	}
+}
+
+func (a *BaseMinder[N, P]) GetParty(
+	m MetaContext,
+	t lcl.ConfigTeam,
+) (
+	*N,
+	error,
+) {
+	return a.getParty(m, t, &PLCOpts{})
+}
+
+// GetPartyForceRefresh is GetParty, but reloads the party's backing team even
+// if the cached node is still fresh -- e.g. to mint a new view bearer token
+// after the server rejected the cached one as stale.
+func (a *BaseMinder[N, P]) GetPartyForceRefresh(
+	m MetaContext,
+	t lcl.ConfigTeam,
+) (
+	*N,
+	error,
+) {
+	return a.getParty(m, t, &PLCOpts{ForceRefresh: true})
+}
+
+func (a *BaseMinder[N, P]) getParty(
+	m MetaContext,
+	t lcl.ConfigTeam,
+	opts *PLCOpts,
+) (
+	*N,
+	error,
+) {
+	plcn, err := a.plc.Load(m, t, opts)
+	if err != nil {
+		return nil, err
+	}
+	fqef, err := plcn.FQEntityFixed()
+	if err != nil {
+		return nil, err
+	}
+
+	a.partiesMu.Lock()
+	defer a.partiesMu.Unlock()
+	ret := a.parties[*fqef]
+	if ret != nil {
+		return ret, nil
+	}
+
+	ret = new(N)
+	ret.SetPLCNode(plcn)
+	a.initNodeFn(ret)
+	a.parties[*fqef] = ret
+
+	return ret, nil
+}

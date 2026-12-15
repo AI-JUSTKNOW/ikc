@@ -1,0 +1,202 @@
+// Copyright (c) 2025 ne43, Inc.
+// Licensed under the MIT License. See LICENSE in the project root for details.
+
+// Shared types for FOKS realtime / chat. Carries chat, CRDT updates, and
+// notifications on the same fabric. See docs/chat-server-design.md for the
+// overall design; the SQL shape is in server/sql/foks_realtime.sql.
+//
+// Stage 1a scope: direct-team channels only, encrypted text + system messages,
+// no ad-hoc teams, no attachments, no push.
+
+@0x66a87546bca14e33;
+
+// RT = "Real Time" -- usually used for chat but should be general enough to 
+//  handle other use cases.
+typedef RTMsgSeq = Uint;            // monotonic per channel; messages_enc.seq
+typedef RTInboxVersion = Uint;      // per (uid, appID); user_inbox.inbox_version
+typedef RTChannelSeqno = Uint;      // CAS on channel metadata updates
+typedef RTChannelName = Text;       // UTF8-ok; no spaces; hyphens allowed; < 40 chars; "" == "general"
+typedef RTChannelDesc = Text;       // UTF-ok; arbitrary text; < 512 chars
+
+// Start higher than KV, so we can tell IDs apart without context
+enum RTIDType {
+    Channel @16;
+    Msg @17;
+}
+
+typedef RTChannelIDShort = Int;     // random 63-bit, unique across all teams; BIGINT in SQL
+typedef RTChannelID = Blob(16);     // Full channelID
+typedef RTMsgID = Blob(16);         // Full msgID
+typedef RTID = Blob(17);            // Generic Realtime ID
+
+
+// app_id lets the same fabric carry chat, CRDTs, notifications, etc. Mirrors
+// the foks_realtime.app_id postgres enum.
+enum RTAppID {
+    None @0;
+    Chat @1;
+    Crdt @2;
+    Notif @3;
+}
+
+// Push-notification transport. Mirrors the foks_realtime.push_platform
+// postgres enum.
+enum RTPushPlatform {
+    None @0;
+    Apns @1;
+    Fcm @2;
+}
+
+typedef RTPushToken = Blob; // opaque APNs/FCM device token
+
+// Server inspects msg_type for routing (push, badging) but cannot decrypt the
+// body. Mirrors foks_realtime.msg_type.
+enum RTMsgType {
+    None @0;
+    Basic @1;
+    Edit @2;
+    Delete @3;
+    Reactji @4;
+    Attachment @5;
+    Reply @6;
+    System @7;
+    Join @8;
+    Leave @9;
+}
+
+enum RTKeyType {
+    ChannelName @1;
+    ChannelDesc @2;
+    Data @3; 
+}
+
+variant RTKeyVar switch (t : RTKeyType) {
+    default : void;
+}
+
+struct RTKeyDerivation @0xee6956bd3980334a {
+    app @0 : RTAppID;
+    var @1 : RTKeyVar;
+}
+
+// prevSeq is the last message the server acked, that the client has seen.
+// prevID is the last message that the client has seen; they might not agree,
+// if for instance, the user is typing two messages rapidly.
+struct RTMsgMetadata {
+    msgID @0 : RTMsgID; // random per message --- crucial for security!!!
+    prevID @1 : RTMsgID;
+    prevSeq @2 : RTMsgSeq; 
+    sendTime @3 : Time;
+    typ @4 : RTMsgType;
+    furtherUserAttribution @5 : Option(UID);
+}
+
+// Fills in a few more fields that the server knows via mTLS parameters,
+// send args or via joins. But they all go into the nonce.
+struct RTMsgNoncer @0xd45941000217cf8a {
+    md @0 : RTMsgMetadata;
+    sender @1 : Option(FQParty); // if system message, no sender
+    appID @2 : RTAppID;
+    team @3 : FQParty;
+    chid @4 : RTChannelID;
+}
+
+struct RTMsgPlaintext @0xd156b7500ebab236 {
+    md @0 : RTMsgMetadata;
+    body @1 : RTMsgBody;
+}
+
+typedef RTMsgPlaintextBasic = Blob;
+
+struct RTMsgPlaintextPegged {
+    basic @0 : RTMsgPlaintextBasic;
+    replyTo @1 : RTMsgID;
+}
+
+variant RTMsgBody switch (t : RTMsgType) @0xc830111a77ab24f6 {
+    case Basic @1 : RTMsgPlaintextBasic;
+    case Reply, Reactji, Edit @2 : RTMsgPlaintextPegged;
+}
+
+enum RTChannelNameType  {
+    Utf8v1 @1;
+}
+
+// Plaintext input to name_box. Variant so we can distinguish the default
+// "general" channel from a named one, and add structure later (topic, etc.)
+// without a wire break.
+variant RTChannelNamePlaintext switch (t : RTChannelNameType) @0xbe4f7ec6ba0b1393 { 
+    case Utf8v1 @1 : RTChannelName;   // named channel in UTf8 (v1)
+}
+
+enum RTChannelDescType {
+    Utf8v1 @1;
+}
+
+variant RTChannelDescPlaintext switch (t : RTChannelDescType) @0xd14f88f5ae7aaecb {
+    case Utf8v1 @1 : RTChannelDesc;    // simple utf-8 description (v1)
+}
+
+// For ChannelDesc and ChannelName, and regular messages (so far).
+// Encrypted message body. Key derivation: per-channel symmetric key derived
+// from the parent team's PTK at rg (see design doc, "Crypto").
+struct RTBoxRG{
+    rg @0 : RoleAndGen;
+    box @1 : SecretBox;
+}
+
+typedef RTChannelSetVersion = Uint;
+
+enum RTChannelTier {
+    None @0;
+    Bottom @1;
+    Admin @2;
+}
+
+enum MsgBodyType {
+    Plaintext @0;
+    Encrypted @1;
+}
+
+variant RTMsgCiphertext switch (t : BoxType) {
+    case NACL @0 : NaclCiphertext;
+}
+
+// Nonce is computed from Noncer, to save space.
+struct RTMsgBox {
+    ctext @0 : RTMsgCiphertext;
+    rg @1 : RoleAndGen;
+}
+
+// Variant so the server can author plaintext system messages (join/leave/etc.)
+// without holding a PTK. Mirrors foks_realtime.messages_enc vs messages_clear.
+variant RTMsgWrapper switch (t : MsgBodyType) {
+    case Plaintext @0 : Blob; // server-readable plaintext payload
+    case Encrypted @1 : RTMsgBox;
+}
+
+enum RTThreadDir {
+    Forward @0;   // increasing seq (older -> newer)
+    Backward @1;  // decreasing seq (newer -> older)
+}
+
+// Subscribe long-poll: server returns when inbox advances past `since` OR the
+// timeout elapses. Cheap stand-in for true server-push until Stage 2c wires up
+// Redis pub/sub and a callback protocol.
+struct RTInboxPollRes {
+    bumped @0 : Bool;                  // false if returned due to timeout
+    inboxVersion @1 : RTInboxVersion;  // current head (== since if !bumped)
+}
+
+// RTMsgCached does know what its sequence is, but we index by seqno,
+// so we don't need to store it here.
+struct RTMsgCached {
+    md @0 : RTMsgNoncer;
+    mw @1 : RTMsgWrapper;
+    sit @2 : Time; // server-insert-time 
+}
+
+struct RTMsgCachedWithSeq {
+    cm @0 : RTMsgCached;
+    seq @1 : RTMsgSeq; // server-assigned sequence number
+}

@@ -1,0 +1,119 @@
+// ikc workspace format. Only the client opens the boxes.
+@0xd8168cb87767268c;
+
+typedef VaultID = Blob(16);
+typedef VaultPlaintext @0xb6a273c2a8aaf00c = Blob;
+
+// A fresh seed for each resource and each revision. For list grants
+// include the path. For other grants include only the digest of this
+// payload with the path supplied and pathHash set to zero.
+struct VaultKeyPayload @0x84c8eabee2e928b1 {
+    workspace @0 : FQParty;
+    revision @1 : KVVersion;
+    resource @2 : VaultID;
+    recipient @3 : PartyID;
+    path @4 : KVPath;
+    seed @5 : SecretSeed32;
+    pathHash @6 : StdHash;
+}
+
+// A names-only grant never contains a value seed.
+struct VaultNamePayload @0x8b45a337d45c82e9 {
+    workspace @0 : FQParty;
+    revision @1 : KVVersion;
+    resource @2 : VaultID;
+    recipient @3 : PartyID;
+    path @4 : KVPath;
+}
+
+// Match Box.HYBRID at tag 2 for existing signed records. Other tags
+// require a client that understands names-only access. Mark the policy
+// even for an empty folder so an older owner cannot expand it as read.
+enum VaultBoxType {
+    HYBRID @2;
+    NAME @3;
+    POLICY_V2 @4;
+}
+
+variant VaultBox switch (t : VaultBoxType) {
+    case HYBRID @2 : BoxHybrid;
+    case NAME @3 : BoxHybrid;
+    case POLICY_V2 @4 : BoxHybrid;
+}
+
+// HYBRID carries a value seed. NAME permits only listing.
+// Only the workspace owner can change the directory.
+struct VaultShare {
+    recipient @0 : PartyID;
+    verifyKey @1 : EntityID;
+    list @2 : Bool;
+    update @3 : Bool;
+    expires @4 : Time;
+    keyBox @5 : VaultBox;
+    // The signed team link granting membership. Zero for a personal
+    // workspace and the workspace's own key.
+    membership @6 : Seqno;
+}
+
+struct VaultEntry {
+    resource @0 : VaultID;
+    shares @1 : List(VaultShare);
+}
+
+// Only the owner opens the original rules. Keep folder boundaries so
+// newly created descendants inherit the same policy on the next edit.
+struct VaultRule {
+    recipient @0 : FQUser;
+    path @1 : KVPath;
+    folder @2 : Bool;
+    list @3 : Bool;
+    update @4 : Bool;
+    expires @5 : Time;
+    membership @6 : Seqno;
+    listOnly @7 : Bool;
+}
+
+struct VaultPolicy @0xdc80845dfb012594 {
+    workspace @0 : FQParty;
+    revision @1 : KVVersion;
+    rules @2 : List(VaultRule);
+}
+
+struct VaultDirectory @0xaaffcdbc5479023e {
+    entries @0 : List(VaultEntry);
+    policyBox @1 : VaultBox;
+}
+
+// A client can observe a newer signed head even after it loses access
+// to the directory. A head alone grants no access to a value.
+struct VaultHead @0x808e2f5b35474f18 {
+    workspace @0 : FQParty;
+    revision @1 : KVVersion;
+    directoryHash @2 : StdHash;
+    ownerGen @3 : Generation;
+}
+
+struct VaultManifest {
+    head @0 : VaultHead;
+    sig @1 : Signature;
+    directory @2 : Option(VaultDirectory);
+}
+
+struct VaultValue @0xc6b83c36e7f76892 {
+    headHash @0 : StdHash;
+    resource @1 : VaultID;
+    version @2 : KVVersion;
+    writer @3 : PartyID;
+    data @4 : SecretBox;
+}
+
+struct SignedVaultValue {
+    value @0 : VaultValue;
+    sig @1 : Signature;
+}
+
+// Publish the next directory and all re-encrypted values atomically.
+struct VaultSnapshot @0xfc1e4eadf1d693fb {
+    manifest @0 : VaultManifest;
+    values @1 : List(SignedVaultValue);
+}

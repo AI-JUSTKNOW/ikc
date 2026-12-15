@@ -1,0 +1,16 @@
+ikc client (ikc and foks)
+Copyright (c) 2026 AI JUSTKNOW, LLC
+
+This client derives from FOKS (https://github.com/foks-proj/go-foks).
+Copyright (c) 2025 foks-proj
+Copyright (c) 2025 ne43, Inc.
+
+See LICENSE for the MIT terms. Preserve the notices in the source files.
+Keep THIRD_PARTY_NOTICES with source and binary distributions. It includes
+the Go runtime, external modules and the full Keybase BSD-3-Clause notice.
+
+Copyright 2015 Keybase, Inc. All rights reserved.
+This notice applies to env_default.go, env_ios.go, home.go and
+home_nix_test.go in client/libclient.
+
+Third-party components retain their own terms. No endorsement is implied.
